@@ -17,7 +17,7 @@ defmodule Decorator.Decorate do
     attrs = extract_attributes(env.module, body)
     decorated = {kind, fun, args, guards, body, decorators, attrs}
 
-    Module.put_attribute(env.module, :decorated, decorated)
+    Module.put_attribute(env.module, :decorator_decorated, decorated)
     Module.delete_attribute(env.module, :decorate)
   end
 
@@ -34,8 +34,8 @@ defmodule Decorator.Decorate do
   end
 
   defmacro before_compile(env) do
-    decorated = Module.get_attribute(env.module, :decorated) |> Enum.reverse()
-    Module.delete_attribute(env.module, :decorated)
+    decorated = Module.get_attribute(env.module, :decorator_decorated) |> Enum.reverse()
+    Module.delete_attribute(env.module, :decorator_decorated)
 
     decorated_functions = decorated_functions(decorated)
 
@@ -122,6 +122,8 @@ defmodule Decorator.Decorate do
         _ -> decorators
       end
 
+    {args, body} = delegate_super(args, body)
+
     body =
       applicable_decorators
       |> Enum.reverse()
@@ -153,6 +155,51 @@ defmodule Decorator.Decorate do
     else
       {prev_funs, [def_clause] ++ attrs ++ all}
     end
+  end
+
+  # The redefined clause overrides the user's clause, so a `super` in a copy of
+  # its body would call that original clause and run the body a second time.
+  # For such clauses the decorators wrap a single `super` call to the original
+  # instead of a copy of its body.
+  defp delegate_super(args, body) do
+    if calls_super?(body) do
+      vars =
+        args
+        |> Enum.with_index()
+        |> Enum.map(fn {_, i} -> Macro.var(:"super_arg#{i}", __MODULE__) end)
+
+      args = args |> Enum.zip(vars) |> Enum.map(fn {arg, var} -> bind_arg(arg, var) end)
+      {args, [do: {:super, [], vars}]}
+    else
+      {args, body}
+    end
+  end
+
+  defp calls_super?(body) do
+    body
+    |> Macro.prewalk(false, fn
+      {:super, _, args} = node, _ when is_list(args) -> {node, true}
+      node, found -> {node, found}
+    end)
+    |> elem(1)
+  end
+
+  defp bind_arg({:\\, meta, [pattern, default]}, var),
+    do: {:\\, meta, [bind_arg(pattern, var), default]}
+
+  # `generated: true` keeps pattern variables that only the body used from
+  # being reported as unused.
+  defp bind_arg(pattern, var) do
+    pattern =
+      Macro.prewalk(pattern, fn
+        {name, meta, context} when is_atom(name) and is_atom(context) ->
+          {name, Keyword.put(meta, :generated, true), context}
+
+        node ->
+          node
+      end)
+
+    {:=, [], [pattern, var]}
   end
 
   defp ensure_do([{:do, _} | _] = body), do: body
